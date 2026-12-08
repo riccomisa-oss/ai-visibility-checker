@@ -42,17 +42,76 @@ _STOREISH = re.compile(r"피자|피제리아|핏제리아|핏쩨리아|pizz|화�
 _SENTENCE_SPLIT = re.compile(r"(?<=[.!?。！？])\s+|\n+")
 
 
-def strip_urls(text: str) -> str:
-    """마크다운 링크는 앵커 텍스트만 남기고, 맨 URL은 지운다.
+# 출처 표기용 앵커 단어. "[리꼬 피자 공식 홈페이지](…)"처럼 앵커에 브랜드명이 있어도
+# 이런 단어가 붙어 있으면 "이 문장의 근거는 저 페이지"라는 출처 포인터이지,
+# 엔진이 리꼬를 서술·추천한 본문이 아니다(본문에서 추천했다면 이름이 링크 밖 서술에도
+# 나온다). 반대로 "**[리꼬 화덕피자 & 파스타 하남미사](지도 URL)**"처럼 가게 이름 자체를
+# 링크로 건 목록 제목은 실제 추천 항목이므로 앵커를 남긴다(07-10·07-28 ChatGPT 실제 형식).
+_SOURCE_ANCHOR = re.compile(
+    r"홈페이지|공식\s*(?:사이트|웹|계정|채널|블로그|인스타)|웹\s*사이트|사이트|블로그|"
+    r"인스타그램|instagram|출처|원문|기사|링크|바로\s*가기|"
+    r"homepage|website|official\s+(?:site|page)|source|blog|link",
+    re.IGNORECASE,
+)
+_DOMAIN_ANCHOR = re.compile(r"(?:https?://)?(?:www\.)?[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}(?:/\S*)?",
+                            re.IGNORECASE)
+_MD_LINK = r"\[([^\]\n]*)\]\(\s*https?://[^)\s]*(?:\s+\"[^\"]*\")?\s*\)"
+# 각주형 출처: [1] · [^1] · [1, 2] · 【1】 · [cite: 5 …] (Gemini)
+_FOOTNOTE_MARK = re.compile(r"\[\^?\d+(?:\s*[,–-]\s*\d+)*\]|【[^】\n]{0,40}】|\[cite[^\]\n]*\]",
+                            re.IGNORECASE)
+# 각주 정의 줄: "[1]: https://…", "[^2] 리꼬 피자 - 네이버 https://…"
+_FOOTNOTE_DEF = re.compile(r"^\s*\[\^?\d+\]:?\s.*$", re.MULTILINE)
+# 맨 끝 출처 목록의 머리 줄: "출처:", "**참고 자료**", "### Sources" 등(내용 없이 제목만)
+_SOURCE_HEADER = re.compile(
+    r"^\s*(?:#{1,6}\s*)?(?:[-*•]\s*)?(?:\*\*|__)?\s*"
+    r"(?:출처|참고\s*(?:자료|링크|문헌)?|관련\s*링크|sources?|references?|citations?)"
+    r"\s*(?:\*\*|__)?\s*[:：]?\s*(?:\*\*|__)?\s*$",
+    re.IGNORECASE,
+)
+_SOURCE_LINE = re.compile(r"https?://|\]\(|^\s*\[\^?\d+\]|^\s*(?:[-*•]|\d+[.)])?\s*[\w.-]+\.[a-z]{2,}\b",
+                          re.IGNORECASE)
 
-    ricco-pizza.com 같은 인용 URL에만 브랜드가 있는 걸 본문 언급으로 치지 않는다.
+
+def _strip_trailing_sources(text: str) -> str:
+    """맨 끝 출처 목록(머리 줄 + 링크/각주로만 된 줄들)을 통째로 지운다.
+
+    머리 줄 뒤 비어 있지 않은 줄이 전부 URL·링크·각주·도메인 줄일 때만 지운다.
+    중간에 서술 문장이 섞이면 출처 목록이 아니라 본문으로 보고 남긴다.
     """
+    lines = text.split("\n")
+    for i in range(len(lines) - 1, -1, -1):
+        if _SOURCE_HEADER.match(lines[i]):
+            tail = [ln for ln in lines[i + 1:] if ln.strip()]
+            if tail and all(_SOURCE_LINE.search(ln) for ln in tail):
+                return "\n".join(lines[:i])
+            break
+    return text
+
+
+def strip_urls(text: str) -> str:
+    """판정 본문에서 출처 표기를 걷어낸다. detector·analysis 공용.
+
+    - 맨 끝 출처 목록, 각주 정의 줄, 각주 표기([1]·[^1]·【1】·[cite: …])는 삭제
+    - 마크다운 링크는 앵커가 도메인/URL이거나, 괄호로 감싼 인용형 "([…](…))"이거나,
+      앵커에 출처 단어(홈페이지·블로그·출처…)가 있으면 통째로 삭제. 그 밖(가게 이름을
+      링크로 건 목록 항목 등)은 앵커 텍스트만 남긴다.
+    - 맨 URL은 삭제
+    ricco-pizza.com 같은 인용 URL/출처 앵커에만 브랜드가 있는 걸 본문 언급으로 치지 않는다.
+    """
+    text = _strip_trailing_sources(text)
+    text = _FOOTNOTE_DEF.sub("", text)
+
+    # "([리꼬 피자](…))" · "([a](…), [b](…))" 같은 괄호 인용은 앵커와 무관하게 출처 표기.
+    text = re.sub(r"[(（]\s*" + _MD_LINK + r"(?:\s*[,;·]\s*" + _MD_LINK + r")*\s*[)）]", "", text)
+
     def _anchor(m: re.Match) -> str:
         t = m.group(1).strip()
-        # ([ricco-pizza.com](…)) 같은 출처 표기는 앵커가 도메인일 뿐 본문 언급이 아니다.
-        return "" if re.fullmatch(r"[\w.-]+\.[a-z]{2,}(?:/\S*)?", t, re.IGNORECASE) else t
+        if not t or _DOMAIN_ANCHOR.fullmatch(t) or _SOURCE_ANCHOR.search(t):
+            return ""
+        return t
 
-    text = re.sub(r"\[([^\]]*)\]\(\s*https?://[^)]*\)", _anchor, text)
+    text = re.sub(_MD_LINK, _anchor, text)
+    text = _FOOTNOTE_MARK.sub("", text)
     text = re.sub(r"https?://\S+", "", text)
     return re.sub(r"\(\s*\)", "", text)
 

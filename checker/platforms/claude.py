@@ -2,15 +2,15 @@ from __future__ import annotations
 import os
 import anthropic
 
-# 검색 결과 지역 편향을 한국(하남)으로 고정한다. 미설정 시 러너 IP(GitHub Actions 미국
+# 검색 결과 지역 편향을 한국(경기도)으로 고정한다. 미설정 시 러너 IP(GitHub Actions 미국
 # 리전)를 따라 결과가 달라져 로컬 질의 측정이 왜곡된다. ChatGPT 어댑터와 같은 이유.
 # 필드: anthropic.types.UserLocationParam (type=approximate, city, region, country, timezone)
-# ⚠️ 하남 고정이라 분당 질의에도 하남 근방 편향이 걸릴 수 있다(질의별 위치는 미지원).
+# 2026-12-08: city=Hanam 제거 — 하남 고정이 분당 질의까지 하남 쪽으로 기울여서
+# 두 매장 모두 포함하는 region(경기도)까지만 준다(질의별 위치는 미지원).
 USER_LOCATION = {
     "type": "approximate",
     "country": "KR",
     "region": "Gyeonggi-do",
-    "city": "Hanam",
     "timezone": "Asia/Seoul",
 }
 

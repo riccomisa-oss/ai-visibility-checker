@@ -1,14 +1,19 @@
 from __future__ import annotations
 import re
 
+from checker.analysis import strip_urls
 
-DETECTOR_VERSION = "2.0-scoped-negatives"
+
+# 3.0: 출처 표기(도메인 앵커·괄호 인용 링크·출처형 앵커·각주·끝 출처 목록)를 판정
+# 본문에서 제거. 다른 가게 문단 끝에 "([ricco-pizza.com](…))"만 붙은 답변을
+# 노출로 오판하던 결함 수정(2026-12-08 운영자 승인).
+DETECTOR_VERSION = "3.0-strip-citations"
 
 
 def _contexts(text: str) -> list[str]:
-    # 인용 URL에만 브랜드가 있는 경우는 본문 노출이 아니다.
-    text = re.sub(r"\[([^\]]+)\]\(https?://[^)]+\)", r"\1", text)
-    text = re.sub(r"https?://\S+", "", text)
+    # 인용 URL·출처 표기에만 브랜드가 있는 경우는 본문 노출이 아니다.
+    # 제거 규칙은 analysis.strip_urls 하나로 공유한다(순위·플래그와 같은 본문을 본다).
+    text = strip_urls(text)
     paragraphs = re.split(r"\n\s*\n", text)
     contexts: list[str] = []
     heading = ""

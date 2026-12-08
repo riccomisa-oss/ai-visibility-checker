@@ -35,3 +35,15 @@ def test_negative_control_false_positives_cleared():
         assert original["negative_control"]["claude"]["hits"] == 1
         nc = reaggregate(original)["negative_control"]["claude"]
         assert nc["hits"] == 0 and nc["mentions"] == 1, name
+
+
+def test_recompute_report_keeps_source_and_excludes_errors():
+    from scripts.recompute_report import recompute
+    original = _load("2026-10-30.json")
+    untouched = deepcopy(original)
+    res = recompute("2026-10-30", original)
+    assert original == untouched
+    r = res["rows"]["chatgpt"]
+    assert (r["old_exp"], r["old_den"], r["new_exp"], r["new_den"]) == (14, 29, 14, 26)
+    assert res["empty"]["chatgpt"] == 4          # 오류 3 + 역지표 오류 1(원문 없음)
+    assert res["flips_off"] == []

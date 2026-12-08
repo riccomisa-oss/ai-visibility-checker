@@ -138,7 +138,10 @@ def test_query_sends_user_location_and_splits_cited_vs_retrieved(monkeypatch):
     assert tool["type"] == "web_search_20250305"
     assert tool["user_location"]["type"] == "approximate"
     assert tool["user_location"]["country"] == "KR"
-    assert tool["user_location"]["city"] == "Hanam"
+    assert tool["user_location"]["region"] == "Gyeonggi-do"
+    assert tool["user_location"]["timezone"] == "Asia/Seoul"
+    # 하남 고정은 분당 질의를 하남 쪽으로 기울인다 → 도시 없이 경기도까지만(2026-12-08).
+    assert "city" not in tool["user_location"]
 
     assert result["status"] == "ok"
     assert result["searched"] is True

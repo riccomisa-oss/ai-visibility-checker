@@ -181,3 +181,12 @@ def test_quota_error_detected(platform, msg):
 ])
 def test_transient_error_not_quota(platform, msg):
     assert a.is_quota_error(platform, msg) is False
+
+
+def test_strip_urls_keeps_store_name_link_but_drops_source_links():
+    text = ("**[리꼬 피자 하남](https://maps.google.com/x)** 추천. "
+            "([ricco-pizza.com](https://ricco-pizza.com/)) "
+            "[리꼬 블로그](https://blog.naver.com/ricco)")
+    out = a.strip_urls(text)
+    assert "리꼬 피자 하남" in out
+    assert "ricco" not in out.lower() and "블로그" not in out
