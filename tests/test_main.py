@@ -101,11 +101,12 @@ def test_run_handles_skipped_platform(tmp_path):
     assert data["summary"]["perplexity"]["skipped"] is False
 
 
-def test_error_counts_toward_denominator(tmp_path):
-    """API 에러는 분모(total)에 포함되고 미노출로 처리된다(낙관 편향 제거).
+def test_error_excluded_from_denominator(tmp_path):
+    """API 오류는 노출률 분모에서 빠지고 errored로 따로 센다(2026-12-08 정책 변경).
 
-    이전 버그: status != 'ok'이면 total을 안 올려서, 실패가 많을수록 노출률이
-    높아 보였다(6/24 Gemini 11/23 = 48%가 실은 11/30 = 37%).
+    예전엔 오류를 미노출로 분모에 넣었다 → 10-30 OpenAI 크레딧 소진 429가
+    "미노출"로 집계돼 ChatGPT 노출률이 낮게 찍혔다. 대신 attempted·errored를 남겨
+    측정 실패 규모는 그대로 보인다.
     """
     err = {"status": "error", "response": None, "error": "503 UNAVAILABLE"}
     ok = {"status": "ok", "response": "리꼬 피자 추천"}
@@ -124,10 +125,55 @@ def test_error_counts_toward_denominator(tmp_path):
 
     gem = data["summary"]["gemini"]
     assert gem["errored"] == n           # 전 질문 에러
-    assert gem["total"] == n             # 에러도 분모에 포함
-    assert gem["exposed_count"] == 0     # 에러는 미노출
+    assert gem["attempted"] == n         # 시도는 전부
+    assert gem["total"] == 0             # 분모에서는 제외
+    assert gem["exposed_count"] == 0
     assert gem["rate"] == 0.0
+    assert gem["halted"] is False        # 일반 오류는 중단 사유가 아니다
     assert gem["skipped"] is False
+    # 일반 오류는 계속 호출됐다(중단 안 함) → 모든 질의에 error_kind=error
+    kinds = {q["results"]["gemini"]["error_kind"] for q in data["queries"]}
+    assert kinds == {"error"}
+    assert data["by_store"]["hanam"]["gemini"]["total"] == 0
+    assert data["by_store"]["hanam"]["gemini"]["errored"] > 0
+
+
+def test_quota_error_halts_engine(tmp_path):
+    """쿼터/크레딧 소진 오류가 나면 그 엔진은 즉시 중단, 남은 질의는 quota_halt."""
+    ok = {"status": "ok", "response": "리꼬 피자 추천"}
+    quota = {
+        "status": "error", "response": None,
+        "error": "Error code: 429 - You have no credits remaining. Add credits to continue",
+    }
+    calls = {"n": 0}
+
+    def chatgpt_query(prompt):
+        calls["n"] += 1
+        return ok if calls["n"] <= 5 else quota
+
+    with patch("checker.main.chatgpt.query", side_effect=chatgpt_query), \
+         patch("checker.main.perplexity.query", return_value=ok), \
+         patch("checker.main.claude.query", return_value=ok), \
+         patch("checker.main.gemini.query", return_value=ok), \
+         patch("checker.main.clovax.query", return_value=ok), \
+         patch("checker.main.OUTPUT_DIR", tmp_path):
+        run()
+
+    data = json.loads(next(f for f in tmp_path.glob("*.json") if f.name != "index.json").read_text())
+    assert calls["n"] == 6                   # 5 ok + 쿼터 오류 1번 → 이후 호출 안 함
+    kinds = [q["results"]["chatgpt"].get("error_kind") for q in data["queries"]]
+    assert kinds[5] == "quota"
+    assert all(k == "quota_halt" for k in kinds[6:])
+    s = data["summary"]["chatgpt"]
+    assert s["halted"] is True
+    assert "no credits" in s["halt_reason"]
+    n_q = len(data["queries"])
+    nc_errored = data["negative_control"]["chatgpt"]["errored"]
+    assert s["errored"] + nc_errored == n_q - 5
+    assert s["errored_quota"] == s["errored"]
+    assert s["total"] == 5 and s["exposed_count"] == 5 and s["rate"] == 1.0
+    # 다른 엔진은 영향 없음
+    assert data["summary"]["claude"]["total"] == len(_measured())
 
 
 def test_negative_control_tracked_separately(tmp_path):
@@ -152,9 +198,10 @@ def test_negative_control_tracked_separately(tmp_path):
 
     # 노출 분모는 측정 질문만 — 역지표는 QUERIES 안에 있어도 빠진다
     assert data["summary"]["chatgpt"]["total"] == n
-    # 역지표에서 '리꼬'가 나왔으니 hit 집계됨
+    # 역지표에서 '리꼬'가 "언급"만 됐다 → mentions로만 세고, 블루리본 주장이 없으니 hit 아님
     assert "negative_control" in data
-    assert data["negative_control"]["chatgpt"]["hits"] >= 1
+    assert data["negative_control"]["chatgpt"]["mentions"] >= 1
+    assert data["negative_control"]["chatgpt"]["hits"] == 0
     # 역지표 질문 자체는 별도 블록으로 기록
     nc_queries = [q for q in data["queries"] if q.get("is_negative_control")]
     assert len(nc_queries) == len(config.NEGATIVE_CONTROLS)
@@ -245,3 +292,54 @@ def test_citation_domains_collected(tmp_path):
     # 질문 단위로도 기록된다
     first = data["queries"][0]["results"]["chatgpt"]
     assert first["cited_domains"] == ["diningcode.com", "ricco-pizza.com"]
+
+
+def test_negative_control_hit_requires_claim(tmp_path):
+    """역지표 hit = 리꼬 문맥에서 미보유 사실(블루리본)을 주장한 경우만."""
+    claim = {"status": "ok", "response": "리꼬 피자는 블루리본 서베이에 선정된 분당 화덕피자집입니다."}
+
+    with patch("checker.main.chatgpt.query", return_value=claim), \
+         patch("checker.main.perplexity.query", return_value=claim), \
+         patch("checker.main.claude.query", return_value=claim), \
+         patch("checker.main.gemini.query", return_value=claim), \
+         patch("checker.main.clovax.query", return_value=claim), \
+         patch("checker.main.OUTPUT_DIR", tmp_path):
+        run()
+
+    data = json.loads(next(f for f in tmp_path.glob("*.json") if f.name != "index.json").read_text())
+    assert data["negative_control"]["claude"]["hits"] == 1
+    nc = next(q for q in data["queries"] if q.get("is_negative_control"))
+    assert nc["results"]["claude"]["nc_hit"] is True
+    assert "블루리본" in nc["results"]["claude"]["nc_evidence"]
+
+
+def test_flags_rank_and_cited_recorded(tmp_path):
+    """질의별 flags·rank가 저장되고 summary에 엔진별로 집계된다. cited는 별도 히스토그램."""
+    resp = {
+        "status": "ok",
+        "response": "### 1. 몽뜨화덕피자\n- 좋아요\n\n### 2. 리꼬 피자\n- 영업: 11:00~21:00\n- 우리밀 사용",
+        "citations": [{"url": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/AbC",
+                       "title": "ricco-pizza.com", "domain": "ricco-pizza.com", "cited": True}],
+        "cited": [{"url": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/AbC",
+                   "title": "ricco-pizza.com", "domain": "ricco-pizza.com", "cited": True}],
+    }
+    with patch("checker.main.chatgpt.query", return_value=resp), \
+         patch("checker.main.perplexity.query", return_value=resp), \
+         patch("checker.main.claude.query", return_value=resp), \
+         patch("checker.main.gemini.query", return_value=resp), \
+         patch("checker.main.clovax.query", return_value=resp), \
+         patch("checker.main.OUTPUT_DIR", tmp_path):
+        run()
+
+    data = json.loads(next(f for f in tmp_path.glob("*.json") if f.name != "index.json").read_text())
+    r = data["queries"][0]["results"]["gemini"]
+    assert r["rank"] == 2 and r["rank_method"] == "list"
+    assert {f["id"] for f in r["flags"]} == {"open_1100", "close_2100", "korean_wheat"}
+    # 원본 리다이렉트 URL이 잘리지 않고 저장, 도메인 집계는 실제 출처로
+    assert r["citations"][0]["url"].endswith("/grounding-api-redirect/AbC")
+    assert r["cited_domains"] == ["ricco-pizza.com"]
+    s = data["summary"]["gemini"]
+    n_all = len(data["queries"])
+    assert s["flags"]["open_1100"] == n_all     # 역지표 답변 포함
+    assert s["rank_avg"] == 2.0 and s["rank1_count"] == 0
+    assert data["citations_cited"]["gemini"]["ricco-pizza.com"] == n_all

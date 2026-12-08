@@ -93,3 +93,90 @@ def test_query_returns_error_on_exception(monkeypatch):
 
     assert result["status"] == "error"
     assert "Rate limit" in result["error"]
+
+
+def _real_message():
+    """설치된 anthropic SDK의 실제 타입으로 응답을 만든다(필드명 오타를 테스트가 잡도록)."""
+    from anthropic.types import (
+        CitationsWebSearchResultLocation, Message, ServerToolUseBlock, TextBlock,
+        WebSearchResultBlock, WebSearchToolResultBlock,
+    )
+    return Message(
+        id="msg_1", type="message", role="assistant", model="claude-haiku-4-5-20251001",
+        stop_reason="end_turn", stop_sequence=None,
+        usage={"input_tokens": 1, "output_tokens": 1},
+        content=[
+            ServerToolUseBlock(id="srvtoolu_1", type="server_tool_use", name="web_search",
+                               input={"query": "하남 화덕피자"}),
+            WebSearchToolResultBlock(
+                type="web_search_tool_result", tool_use_id="srvtoolu_1",
+                content=[
+                    WebSearchResultBlock(type="web_search_result", url="https://ricco-pizza.com/",
+                                         title="리꼬 피자", encrypted_content="x", page_age="2026-10-01"),
+                    WebSearchResultBlock(type="web_search_result", url="https://www.diningcode.com/a",
+                                         title="다이닝코드", encrypted_content="y"),
+                ],
+            ),
+            TextBlock(type="text", text="리꼬 피자를 추천합니다.", citations=[
+                CitationsWebSearchResultLocation(
+                    type="web_search_result_location", url="https://ricco-pizza.com/",
+                    title="리꼬 피자", cited_text="천연발효종", encrypted_index="z"),
+            ]),
+        ],
+    )
+
+
+def test_query_sends_user_location_and_splits_cited_vs_retrieved(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    with patch("checker.platforms.claude.anthropic.Anthropic") as mock_client_class:
+        mock_client = MagicMock()
+        mock_client.messages.create.return_value = _real_message()
+        mock_client_class.return_value = mock_client
+        result = query("하남미사 화덕피자 맛집 추천해줘")
+
+    tool = mock_client.messages.create.call_args.kwargs["tools"][0]
+    assert tool["type"] == "web_search_20250305"
+    assert tool["user_location"]["type"] == "approximate"
+    assert tool["user_location"]["country"] == "KR"
+    assert tool["user_location"]["city"] == "Hanam"
+
+    assert result["status"] == "ok"
+    assert result["searched"] is True
+    assert result["cited"] == [{"url": "https://ricco-pizza.com/", "title": "리꼬 피자"}]
+    assert [(r["url"], r["cited"]) for r in result["retrieved"]] == [
+        ("https://ricco-pizza.com/", True),
+        ("https://www.diningcode.com/a", False),
+    ]
+    assert result["retrieved"][0]["page_age"] == "2026-10-01"
+    # 예전 스키마(도메인 집계용)는 그대로 유지
+    assert result["citations"] == [
+        "https://ricco-pizza.com/", "https://www.diningcode.com/a", "https://ricco-pizza.com/",
+    ]
+
+
+def test_user_location_matches_sdk_type():
+    """USER_LOCATION 키가 SDK의 UserLocationParam 정의 안에 있어야 한다."""
+    from anthropic.types import UserLocationParam
+    from checker.platforms.claude import USER_LOCATION
+    assert set(USER_LOCATION) <= set(UserLocationParam.__annotations__)
+
+
+def test_search_error_block_recorded(monkeypatch):
+    from anthropic.types import Message, TextBlock, WebSearchToolResultBlock
+    msg = Message(
+        id="msg_2", type="message", role="assistant", model="m", stop_reason="end_turn",
+        stop_sequence=None, usage={"input_tokens": 1, "output_tokens": 1},
+        content=[
+            WebSearchToolResultBlock(type="web_search_tool_result", tool_use_id="t",
+                                     content={"type": "web_search_tool_result_error",
+                                              "error_code": "max_uses_exceeded"}),
+            TextBlock(type="text", text="정보를 찾지 못했어요."),
+        ],
+    )
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    with patch("checker.platforms.claude.anthropic.Anthropic") as mock_client_class:
+        mock_client_class.return_value.messages.create.return_value = msg
+        result = query("q")
+    assert result["status"] == "ok"
+    assert result["search_error"] == "max_uses_exceeded"
+    assert result["retrieved"] == [] and result["cited"] == []

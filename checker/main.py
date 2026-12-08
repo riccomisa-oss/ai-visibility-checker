@@ -1,11 +1,9 @@
 from __future__ import annotations
 import json
-from collections import Counter
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urlparse
 
-from checker import config
+from checker import aggregate, analysis, config
 from checker import detector
 from checker.platforms import chatgpt, perplexity, claude, gemini, clovax
 
@@ -19,73 +17,25 @@ PLATFORM_MODULES = {
     "clovax": clovax,
 }
 
-STORES = ("hanam", "bundang", "brand")
+STORES = aggregate.STORES
+
+# 하위 호환: 예전 코드가 main._domain을 썼다.
+_domain = aggregate.domain
 
 
-def _domain(ref: str) -> str:
-    """인용 URL(또는 도메인 문자열)에서 등록 도메인만 뽑는다.
+def collect() -> list[dict]:
+    """모든 질문을 전 플랫폼에 던져 질의별 결과 리스트를 만든다.
 
-    Gemini는 grounding_chunk.web.uri가 vertexaisearch 리다이렉터라 도메인이
-    안 보이고, 대신 web.title에 실제 도메인이 담겨 온다. 그래서 URL이 아닌
-    맨 도메인 문자열도 받을 수 있어야 한다.
+    쿼터/크레딧 소진 오류가 난 엔진은 그 자리에서 중단하고, 남은 질의는 호출하지 않은 채
+    error_kind=quota_halt로 기록한다(재시도해도 안 풀리고 시간·돈만 버린다).
+    일반 일시 오류(레이트리밋·503 등)는 각 어댑터의 기존 재시도 정책을 그대로 따른다.
     """
-    if not ref:
-        return ""
-    ref = ref.strip()
-    host = urlparse(ref).netloc if "://" in ref else ref.split("/")[0]
-    return host.lower().removeprefix("www.")
-
-
-def run() -> None:
-    """모든 AI 플랫폼에 질문을 던지고 결과를 JSON으로 저장한다."""
-    today = datetime.now().strftime("%Y-%m-%d")
     negative_controls = getattr(config, "NEGATIVE_CONTROLS", [])
     nc_set = set(negative_controls)
     store_by_query = getattr(config, "QUERY_STORE", {})
-
-    # 노출 통계의 분모가 되는 질문 = QUERIES 중 역지표가 아닌 것.
-    # (역지표가 QUERIES에도 들어 있으면 그 질문은 노출 통계에서 빠진다.)
-    measured_queries = [q for q in config.QUERIES if q not in nc_set]
-
-    results: dict = {
-        "date": today,
-        "detector_version": detector.DETECTOR_VERSION,
-        "collected_at": datetime.now().strftime("%H:%M KST"),
-        "queries": [],
-        "summary": {
-            # total = 시도한 전체(ok + error, skipped 제외) — 에러도 분모에 넣어
-            # 미노출로 처리한다. 실패를 분모에서 빼면 노출률이 낙관 편향된다.
-            platform: {
-                "exposed_count": 0,
-                "total": 0,
-                "errored": 0,
-                "skipped": False,
-                "rate": 0.0,
-            }
-            for platform in PLATFORM_MODULES
-        },
-        # 매장별 분리 집계. 총합 노출률은 하남(885리뷰)이 분당(34리뷰)을 가려
-        # "리꼬가 보인다"는 착시를 만든다. 분당이 실제로 0인지 여기서 갈린다.
-        "by_store": {
-            store: {
-                platform: {"exposed_count": 0, "total": 0, "rate": 0.0}
-                for platform in PLATFORM_MODULES
-            }
-            for store in STORES
-        },
-        # AI가 실제로 읽은 출처 도메인. 어떤 오프사이트 채널에 돈을 쓸지는
-        # 여기 뭐가 찍히느냐로만 결정한다(추측 금지).
-        "citations": {platform: {} for platform in PLATFORM_MODULES},
-        # 역지표: 리꼬가 나오면 환각. QUERIES 통계와 완전 분리해서 집계한다.
-        "negative_control": {
-            platform: {"hits": 0, "total": 0} for platform in PLATFORM_MODULES
-        },
-    }
-
-    cite_counters: dict[str, Counter] = {p: Counter() for p in PLATFORM_MODULES}
+    halted: dict[str, str] = {}
 
     def _ask_platforms(q: str, is_nc: bool) -> dict:
-        """한 질문을 전 플랫폼에 던지고 결과 dict를 반환. 통계는 results에 누적."""
         store = store_by_query.get(q)
         query_result: dict = {"query": q, "results": {}}
         if is_nc:
@@ -94,87 +44,45 @@ def run() -> None:
             query_result["store"] = store
 
         for platform_name, module in PLATFORM_MODULES.items():
-            platform_result = module.query(q)
-            status = platform_result["status"]
-            citations = platform_result.get("citations") or []
-            domains = sorted({d for d in (_domain(c) for c in citations) if d})
-
-            if status == "ok":
-                exposed = detector.is_exposed(
-                    platform_result["response"], config.TARGET_KEYWORDS
-                )
-                query_result["results"][platform_name] = {
-                    "exposed": exposed,
-                    "response": platform_result["response"],
-                    "status": "ok",
-                    "citations": citations,
-                    "cited_domains": domains,
-                }
-                # 검색 수행 여부·실제 사용 모델은 어댑터가 알려줄 때만 기록한다.
-                # 인용 0건이 "검색을 안 한 것"인지 "검색했는데 안 잡힌 것"인지
-                # 구분해야 인용 지형 통계를 믿을 수 있다.
-                for extra in ("searched", "model"):
-                    if extra in platform_result:
-                        query_result["results"][platform_name][extra] = platform_result[extra]
-                # 인용 도메인은 역지표 질문에서도 유효한 정보라 함께 센다.
-                cite_counters[platform_name].update(domains)
-
-                if is_nc:
-                    # 역지표: '리꼬' 등장 = 환각 hit. 노출 통계에는 넣지 않는다.
-                    results["negative_control"][platform_name]["total"] += 1
-                    if exposed:
-                        results["negative_control"][platform_name]["hits"] += 1
-                else:
-                    results["summary"][platform_name]["total"] += 1
-                    if exposed:
-                        results["summary"][platform_name]["exposed_count"] += 1
-                    if store:
-                        bs = results["by_store"][store][platform_name]
-                        bs["total"] += 1
-                        if exposed:
-                            bs["exposed_count"] += 1
-            else:
-                query_result["results"][platform_name] = {
-                    "exposed": None,
-                    "response": None,
-                    "status": status,
-                    "error": platform_result.get("error"),
-                }
-                if status == "skipped":
-                    results["summary"][platform_name]["skipped"] = True
-                elif not is_nc:
-                    # 에러도 분모에 포함(미노출 취급) — 낙관 편향 제거
-                    results["summary"][platform_name]["total"] += 1
-                    results["summary"][platform_name]["errored"] += 1
-                    if store:
-                        results["by_store"][store][platform_name]["total"] += 1
-                else:
-                    results["negative_control"][platform_name]["total"] += 1
-
+            if platform_name in halted:
+                query_result["results"][platform_name] = aggregate.halted_entry(
+                    platform_name, halted[platform_name])
+                continue
+            entry = aggregate.annotate(platform_name, module.query(q), q, is_nc)
+            query_result["results"][platform_name] = entry
+            if entry.get("error_kind") == "quota":
+                halted[platform_name] = entry.get("error") or "quota"
+                print(f"⛔ {platform_name}: 쿼터/크레딧 소진 — 남은 질의 호출 중단")
         return query_result
 
-    # QUERIES 순서는 baseline 호환을 위해 보존한다. 다만 역지표로 지정된 질문은
-    # 여기서 is_nc=True로 처리해 노출 통계를 오염시키지 않는다(같은 질문을 두 번
-    # 던지지도 않는다 — 예전엔 QUERIES와 NEGATIVE_CONTROLS 양쪽에 있어 2회 호출됐다).
+    queries: list[dict] = []
+    # QUERIES 순서는 baseline 호환을 위해 보존한다. 역지표로 지정된 질문은 is_nc=True로
+    # 처리해 노출 통계를 오염시키지 않는다(같은 질문을 두 번 던지지도 않는다).
     for q in config.QUERIES:
-        results["queries"].append(_ask_platforms(q, is_nc=q in nc_set))
+        queries.append(_ask_platforms(q, is_nc=q in nc_set))
     for q in negative_controls:
         if q not in config.QUERIES:
-            results["queries"].append(_ask_platforms(q, is_nc=True))
+            queries.append(_ask_platforms(q, is_nc=True))
+    return queries
 
-    # 노출률 계산 (분모 = ok + error, skipped 플랫폼은 total 0 → rate 0)
-    for platform in results["summary"]:
-        s = results["summary"][platform]
-        s["rate"] = round(s["exposed_count"] / s["total"], 3) if s["total"] > 0 else 0.0
-    for store in STORES:
-        for platform, bs in results["by_store"][store].items():
-            bs["rate"] = (
-                round(bs["exposed_count"] / bs["total"], 3) if bs["total"] > 0 else 0.0
-            )
 
-    # 인용 도메인 히스토그램 (빈도 내림차순)
-    for platform, counter in cite_counters.items():
-        results["citations"][platform] = dict(counter.most_common())
+def run() -> None:
+    """모든 AI 플랫폼에 질문을 던지고 결과를 JSON으로 저장한다."""
+    today = datetime.now().strftime("%Y-%m-%d")
+    negative_controls = getattr(config, "NEGATIVE_CONTROLS", [])
+    nc_set = set(negative_controls)
+    measured_queries = [q for q in config.QUERIES if q not in nc_set]
+
+    queries = collect()
+    results: dict = {
+        "date": today,
+        "detector_version": detector.DETECTOR_VERSION,
+        "analysis_version": analysis.ANALYSIS_VERSION,
+        "collected_at": datetime.now().strftime("%H:%M KST"),
+        "queries": queries,
+    }
+    # summary·by_store·citations·citations_cited·negative_control
+    results.update(aggregate.build(queries, PLATFORM_MODULES))
 
     # JSON 저장
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -199,10 +107,13 @@ def run() -> None:
         if s["skipped"]:
             print(f"  {platform}: SKIPPED (API 키 없음)")
             continue
-        err = f" · 에러 {s['errored']}" if s["errored"] else ""
+        err = f" · 오류 {s['errored']}건(분모 제외)" if s["errored"] else ""
+        halt = " · ⛔쿼터 소진으로 중단" if s["halted"] else ""
+        rank = f" · 평균순위 {s['rank_avg']}" if s["rank_avg"] else ""
+        flags = f" · 정확도플래그 {s['flagged_responses']}건" if s["flagged_responses"] else ""
         print(
             f"  {platform}: {s['exposed_count']}/{s['total']} 노출 "
-            f"({s['rate']*100:.0f}%){err}"
+            f"({s['rate']*100:.0f}%){err}{halt}{rank}{flags}"
         )
 
     # 매장별 — 여기가 진짜 지표다. 분당이 0이면 총합이 올라도 의미 없다.
@@ -235,6 +146,11 @@ def run() -> None:
     }
     if nc_alerts:
         print("\n⚠️  역지표 환각 감지(블루리본 등 미보유 사실):", nc_alerts)
+
+    # 정확도 플래그 — 리꼬에 대해 틀린 사실(영업시간·AVPN·우리밀 등)
+    flag_lines = {p: s["flags"] for p, s in results["summary"].items() if s["flags"]}
+    if flag_lines:
+        print("\n⚠️  정확도 플래그(리꼬에 대한 틀린 사실):", flag_lines)
 
 
 if __name__ == "__main__":
